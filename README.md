@@ -3,6 +3,8 @@
 本地离线运行的 Windows 人声分离、歌唱音高识别、吉他和弦/节奏分析与实时测音练习助手（基于 .NET Framework 4.8 WinForms，零 Python 依赖）。
 
 > An offline Windows desktop assistant for vocal separation, neural pitch tracking, guitar chord/rhythm transcription, synced lyric alignment, reference score overlay, and ultra-low-latency live pitch monitoring.
+>
+> 📱 安卓端请见配套仓库：[Era-ser/VocalTrace-Android](https://github.com/Era-ser/VocalTrace-Android)
 
 ## 界面预览
 
