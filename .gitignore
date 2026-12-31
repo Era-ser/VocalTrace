@@ -1,0 +1,42 @@
+# Build outputs & temp staging
+/VocalTrace.exe
+/AnalysisTests.exe
+/StudioTests.exe
+build-*/
+bin/
+obj/
+dist/
+release/
+*.pdb
+*.obj
+*.user
+*.suo
+*.log
+*.tmp
+.vs/
+.vscode/
+
+# Managed third-party DLLs (restore via tools/setup_deps.ps1)
+/*.dll
+
+# Native runtime binaries & DirectML GPU pack (see engine/README.md)
+engine/*.dll
+engine/*.exe
+engine/dml/
+
+# Large ONNX models & SenseVoice pack (model.int8.onnx is 228 MB > GitHub 100 MB limit; see models/README.md)
+models/*.onnx
+models/sense-voice/
+
+# Personal / copyrighted practice scores
+scores/
+
+# Backup archives
+*.zip
+*.bak
+*.old.exe
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
