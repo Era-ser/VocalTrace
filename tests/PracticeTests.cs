@@ -23,6 +23,7 @@ namespace VocalTrace
             TestLiveFrames();
             TestLoopbackResamplerAndSilenceReset();
             TestScaleGuideAndLiveTrack();
+            TestDualLiveMode();
             TestExport();
             TestCacheUpgrade(source);
         }
@@ -434,6 +435,66 @@ namespace VocalTrace
             var micDevs = MicrophoneMonitor.ListMicrophones();
             Check(playDevs != null && micDevs != null, "Device enumeration returned null");
             Console.WriteLine("PASS: LoopbackResampler (48k float32+AA, 44.1k PCM16, 96k Extensible, VocalFocus, silence reset) & device enum.");
+        }
+
+        static void TestDualLiveMode()
+        {
+            Check(Enum.IsDefined(typeof(LiveInputSource), LiveInputSource.Dual), "LiveInputSource.Dual missing");
+
+            var refTrack = new LivePitchTrack();
+            var micTrack = new LivePitchTrack();
+            for (int i = 0; i < 400; i++)
+            {
+                double t = i * LivePitchTrack.Step;
+                float r = (i < 280) ? 69.0f : float.NaN; // A4 loopback, then silent tail
+                float u;
+                if (i < 160) u = 69.08f + (float)(0.08 * Math.Sin(i * 0.15)); // In-tune (+8c +-8c)
+                else if (i < 280) u = 69.65f;                                  // Sharp (+65c)
+                else u = 72.0f;                                                // Mic-only C5 (Sky)
+                refTrack.Record(t, r);
+                micTrack.Record(t, u);
+            }
+
+            double inTuneAcc = PitchSession.FrameAccuracy(69.08f, 69.0f);
+            double sharpAcc = PitchSession.FrameAccuracy(69.65f, 69.0f);
+            Check(inTuneAcc > 0.99 && sharpAcc < 0.80, "Dual FrameAccuracy sanity failed: in=" + inTuneAcc + " sharp=" + sharpAcc);
+
+            using (var chart = new PitchChart())
+            using (var bmp = new Bitmap(1600, 700, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                chart.Size = new Size(1600, 700);
+                chart.LiveMode = true;
+                chart.LiveDualMode = true;
+                chart.LiveTrack = micTrack;
+                chart.LiveRefTrack = refTrack;
+                chart.LiveUserMidi = 69.10f;
+                chart.LiveRefMidi = 69.0f;
+                chart.LiveDualScore = 92;
+                chart.ScaleKind = ScaleGuideKind.Major;
+                chart.ScaleRoot = 0;
+                chart.Seconds = 3.9;
+                var pe = new PaintEventArgs(g, new Rectangle(0, 0, 1600, 700));
+                var onPaint = typeof(Control).GetMethod("OnPaint", BindingFlags.Instance | BindingFlags.NonPublic);
+                for (int i = 0; i < 10; i++)
+                {
+                    chart.Seconds = 3.5 + i * 0.04;
+                    onPaint.Invoke(chart, new object[] { pe });
+                }
+                int g0Before = GC.CollectionCount(0);
+                var sw = Stopwatch.StartNew();
+                for (int i = 0; i < 120; i++)
+                {
+                    chart.Seconds = 2.0 + i * 0.016;
+                    onPaint.Invoke(chart, new object[] { pe });
+                }
+                sw.Stop();
+                int g0Delta = GC.CollectionCount(0) - g0Before;
+                double meanMs = sw.Elapsed.TotalMilliseconds / 120.0;
+                Check(meanMs < 6.0, "Dual live PitchChart render too slow: " + meanMs.ToString("F2") + " ms/frame");
+                Check(g0Delta == 0, "Dual live PitchChart allocated GC Gen0=" + g0Delta);
+                Console.WriteLine("PASS: Dual live mode (loopback diamond/gold band + mic circle/thin line) 1600x700 render " + meanMs.ToString("F2") + " ms/frame, Gen0=" + g0Delta + ".");
+            }
         }
     }
 }

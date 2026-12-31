@@ -57,12 +57,16 @@ namespace VocalTrace
         public bool ShowPianoKeys=true;
         public bool MicActive;
         public bool LiveMode;
+        public bool LiveDualMode;
         public bool LivePaused;
         public LivePitchTrack LiveTrack;
+        public LivePitchTrack LiveRefTrack;
         public string LiveSourceLabel="麦克风";
         public ScaleGuideKind ScaleKind=ScaleGuideKind.Off;
         public int ScaleRoot;
         public float LiveUserMidi=float.NaN;
+        public float LiveRefMidi=float.NaN;
+        public int LiveDualScore=-1;
         public double LiveUserSeconds=double.NaN;
         public double? LoopStart, LoopEnd;
         public string EmptyTitle="把 MP3 / FLAC / APE 拖到这里";
@@ -116,6 +120,7 @@ namespace VocalTrace
         readonly SolidBrush bScaleDegText=new SolidBrush(Color.FromArgb(190,116,223,202));
         readonly SolidBrush bTunerBg=new SolidBrush(Color.FromArgb(145,14,24,34));
         readonly SolidBrush bTunerOkZone=new SolidBrush(Color.FromArgb(46,116,223,202));
+        readonly SolidBrush bLoopbackFill=new SolidBrush(Color.FromArgb(95,255,202,122));
         readonly SolidBrush[] traceBrushes;
 
         readonly Pen pMinor=new Pen(Color.FromArgb(36,57,73));
@@ -123,6 +128,13 @@ namespace VocalTrace
         readonly Pen pScaleDegree=new Pen(Color.FromArgb(92,116,223,202),1f);
         readonly Pen pScaleOut=new Pen(Color.FromArgb(24,57,73),1f);
         readonly Pen pLiveGuide=new Pen(Color.FromArgb(96,116,223,202),1f){DashPattern=new[]{4f,4f}};
+        readonly Pen pLoopbackHalo=new Pen(Color.FromArgb(62,255,202,122),7.5f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round};
+        readonly Pen pLoopbackCore=new Pen(Color.FromArgb(238,255,202,122),2.5f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round};
+        readonly Pen pLoopbackGuide=new Pen(Color.FromArgb(110,255,202,122),1f){DashPattern=new[]{4f,4f}};
+        readonly Pen pLoopbackDiamond=new Pen(Style.Gold,1.8f);
+        readonly Pen pMicDotRing=new Pen(Color.FromArgb(225,240,246,248),1.4f);
+        readonly Pen pLiveGuideCoral=new Pen(Color.FromArgb(100,255,112,122),1f){DashPattern=new[]{4f,4f}};
+        readonly Pen pLiveGuideSky=new Pen(Color.FromArgb(100,106,212,255),1f){DashPattern=new[]{4f,4f}};
         readonly Pen pTunerTrack=new Pen(Color.FromArgb(62,90,108),1f);
         readonly Pen pTunerCenter=new Pen(Color.FromArgb(150,240,241,231),1.2f);
         readonly Pen pBeat=new Pen(Color.FromArgb(42,Style.Sky),1f);
@@ -147,10 +159,11 @@ namespace VocalTrace
         readonly StringFormat sfCenter=new StringFormat{Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center};
         readonly StringFormat sfLyric=new StringFormat{Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center,Trimming=StringTrimming.EllipsisCharacter,FormatFlags=StringFormatFlags.NoWrap};
 
-        // Zero-allocation polyline staging + exact-length pooled arrays + playhead triangle
+        // Zero-allocation polyline staging + exact-length pooled arrays + playhead triangle & diamond
         readonly PointF[] polyBuf=new PointF[2048];
         readonly PointF[][] polyPool=new PointF[2049][];
         readonly PointF[] playheadTri=new PointF[3];
+        readonly PointF[] diamondPts=new PointF[4];
 
         // DPI-keyed text/label/tick measurement caches (zero MeasureString/String.Format per frame)
         float cacheScale=-1f;
@@ -170,8 +183,10 @@ namespace VocalTrace
         int lastScoreVal=-1;
         string cachedScoreText="";
         int lastLiveMidiRound=int.MinValue, lastLiveHzTenths=-1, lastLiveCentsInt=int.MinValue, lastLiveKeyRoot=-1;
-        bool lastLiveInScale, lastLiveJianpu;
+        bool lastLiveInScale, lastLiveJianpu, lastLiveDualFlag;
         string cachedLiveNote="—", cachedLiveHz="", cachedLiveCents="—";
+        int lastRefMidiRound=int.MinValue, lastDualScoreVal=-2;
+        string cachedRefNote="内 —", cachedDualMicNote="麦 —", cachedDualScore="";
 
         // Cached reference-chord mismatch flags (0 Chords.At binary searches per frame)
         ReferenceScore cachedRefForMismatch;
@@ -185,7 +200,7 @@ namespace VocalTrace
         ScaleGuideKind bdScaleKind;
         float bdScale, bdHeaderRight=236f;
         string bdLiveSourceLabel;
-        bool bdPiano, bdJianpu, bdChord, bdLyrics, bdMicLegend, bdStrums, bdRefAny, bdRefChords, bdLiveMode;
+        bool bdPiano, bdJianpu, bdChord, bdLyrics, bdMicLegend, bdStrums, bdRefAny, bdRefChords, bdLiveMode, bdLiveDualMode;
 
         // Cached fretboard card bitmap (value-equality key, zero string allocations!)
         Bitmap fretCard;
@@ -313,8 +328,14 @@ namespace VocalTrace
             base.OnMouseDown(e);
             if (LiveMode)
             {
-                if (LivePaused && LiveTrack != null && LiveTrack.Duration > 0.1 &&
-                    e.Button == MouseButtons.Left && LiveSeekRequested != null)
+                double minO = LiveTrack != null ? LiveTrack.OriginSeconds : 0.0;
+                double maxD = LiveTrack != null ? LiveTrack.Duration : 0.0;
+                if (LiveDualMode && LiveRefTrack != null)
+                {
+                    if (LiveTrack == null) { minO = LiveRefTrack.OriginSeconds; maxD = LiveRefTrack.Duration; }
+                    else { minO = Math.Min(minO, LiveRefTrack.OriginSeconds); maxD = Math.Max(maxD, LiveRefTrack.Duration); }
+                }
+                if (LivePaused && maxD > 0.1 && e.Button == MouseButtons.Left && LiveSeekRequested != null)
                 {
                     using (var g = CreateGraphics())
                     {
@@ -323,7 +344,7 @@ namespace VocalTrace
                         if (plot.Contains(x, y))
                         {
                             double t = LeftTime + (x - plot.Left) / plot.Width * Span;
-                            LiveSeekRequested(Math.Max(LiveTrack.OriginSeconds, Math.Min(LiveTrack.Duration, t)));
+                            LiveSeekRequested(Math.Max(minO, Math.Min(maxD, t)));
                         }
                     }
                 }
@@ -374,7 +395,7 @@ namespace VocalTrace
                 bdKeyRoot == KeyRoot && bdChord == ch && bdLyrics == ly && bdCapo == GuitarCapo &&
                 bdMicLegend == showMicLegend && bdStrums == st && bdRefAny == ra && bdRefChords == rc &&
                 bdScaleKind == ScaleKind && bdScaleRoot == ScaleRoot && bdLiveMode == LiveMode &&
-                bdLiveSourceLabel == LiveSourceLabel)
+                bdLiveDualMode == LiveDualMode && bdLiveSourceLabel == LiveSourceLabel)
                 return;
 
             if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
@@ -384,7 +405,7 @@ namespace VocalTrace
             bdChord = ch; bdLyrics = ly; bdCapo = GuitarCapo; bdMicLegend = showMicLegend;
             bdStrums = st; bdRefAny = ra; bdRefChords = rc;
             bdScaleKind = ScaleKind; bdScaleRoot = ScaleRoot; bdLiveMode = LiveMode;
-            bdLiveSourceLabel = LiveSourceLabel;
+            bdLiveDualMode = LiveDualMode; bdLiveSourceLabel = LiveSourceLabel;
 
             using (Graphics g = Graphics.FromImage(backdrop))
             {
@@ -404,15 +425,49 @@ namespace VocalTrace
                 // Header & static legend
                 if (LiveMode)
                 {
-                    string src = string.IsNullOrEmpty(LiveSourceLabel) ? "麦克风" : LiveSourceLabel;
-                    string hdrTitle = "实时音高 · " + src;
-                    g.DrawString(hdrTitle, fHeader, bInk, 19, 14, StringFormat.GenericTypographic);
-                    float titleW = g.MeasureString(hdrTitle, fHeader, 300, StringFormat.GenericTypographic).Width;
-                    string scaleTag = ScaleKind != ScaleGuideKind.Off ? ScaleGuide.FullLabel(ScaleKind, ScaleRoot) : "自由音高 · 纯 YIN";
-                    float scaleX = 19f + titleW + 12f;
-                    g.DrawString(scaleTag, fSmallBold, ScaleKind != ScaleGuideKind.Off ? bMint : bMuted, scaleX, 16, StringFormat.GenericTypographic);
-                    float scaleW = g.MeasureString(scaleTag, fSmallBold, 240, StringFormat.GenericTypographic).Width;
-                    bdHeaderRight = scaleX + scaleW + 10f;
+                    if (LiveDualMode)
+                    {
+                        string hdrTitle = "实时双路测音";
+                        g.DrawString(hdrTitle, fHeader, bInk, 19, 14, StringFormat.GenericTypographic);
+                        float lx = 19f + g.MeasureString(hdrTitle, fHeader, 240, StringFormat.GenericTypographic).Width + 12f;
+
+                        // Loopback legend: thick gold ribbon + hollow diamond
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.DrawLine(pLoopbackHalo, lx, 23f, lx + 20f, 23f);
+                        g.DrawLine(pLoopbackCore, lx, 23f, lx + 20f, 23f);
+                        DrawDiamond(g, lx + 10f, 23f, 4.2f);
+                        lx += 25f;
+                        g.DrawString("内录", fSmallBold, bGold, lx, 16, StringFormat.GenericTypographic);
+                        lx += g.MeasureString("内录", fSmallBold, 80, StringFormat.GenericTypographic).Width + 11f;
+
+                        // Mic legend: thin mint line + filled circle with light ring
+                        g.DrawLine(pUserOk, lx, 23f, lx + 18f, 23f);
+                        g.FillEllipse(bMint, lx + 5.2f, 19.2f, 7.6f, 7.6f);
+                        g.DrawEllipse(pMicDotRing, lx + 5.2f, 19.2f, 7.6f, 7.6f);
+                        lx += 23f;
+                        g.DrawString("麦克风", fSmallBold, bMint, lx, 16, StringFormat.GenericTypographic);
+                        lx += g.MeasureString("麦克风", fSmallBold, 100, StringFormat.GenericTypographic).Width + 10f;
+
+                        if (ScaleKind != ScaleGuideKind.Off)
+                        {
+                            string sTag = ScaleGuide.ShortTag(ScaleKind, ScaleRoot);
+                            g.DrawString(sTag, fSmallBold, bMuted, lx, 16, StringFormat.GenericTypographic);
+                            lx += g.MeasureString(sTag, fSmallBold, 120, StringFormat.GenericTypographic).Width + 8f;
+                        }
+                        bdHeaderRight = lx + 4f;
+                    }
+                    else
+                    {
+                        string src = string.IsNullOrEmpty(LiveSourceLabel) ? "麦克风" : LiveSourceLabel;
+                        string hdrTitle = "实时音高 · " + src;
+                        g.DrawString(hdrTitle, fHeader, bInk, 19, 14, StringFormat.GenericTypographic);
+                        float titleW = g.MeasureString(hdrTitle, fHeader, 300, StringFormat.GenericTypographic).Width;
+                        string scaleTag = ScaleKind != ScaleGuideKind.Off ? ScaleGuide.FullLabel(ScaleKind, ScaleRoot) : "自由音高 · 纯 YIN";
+                        float scaleX = 19f + titleW + 12f;
+                        g.DrawString(scaleTag, fSmallBold, ScaleKind != ScaleGuideKind.Off ? bMint : bMuted, scaleX, 16, StringFormat.GenericTypographic);
+                        float scaleW = g.MeasureString(scaleTag, fSmallBold, 240, StringFormat.GenericTypographic).Width;
+                        bdHeaderRight = scaleX + scaleW + 10f;
+                    }
                 }
                 else
                 {
@@ -604,10 +659,23 @@ namespace VocalTrace
             EnsureTextCaches(scale);
             RectangleF plot = Plot(w, h);
             int low, high;
-            if (LiveMode && LiveTrack != null)
+            if (LiveMode && (LiveTrack != null || (LiveDualMode && LiveRefTrack != null)))
             {
-                low = LiveTrack.Low;
-                high = LiveTrack.High;
+                if (LiveTrack != null && LiveDualMode && LiveRefTrack != null)
+                {
+                    low = Math.Min(LiveTrack.Low, LiveRefTrack.Low);
+                    high = Math.Max(LiveTrack.High, LiveRefTrack.High);
+                }
+                else if (LiveTrack != null)
+                {
+                    low = LiveTrack.Low;
+                    high = LiveTrack.High;
+                }
+                else
+                {
+                    low = LiveRefTrack.Low;
+                    high = LiveRefTrack.High;
+                }
             }
             else
             {
@@ -1155,6 +1223,18 @@ namespace VocalTrace
 
         void PaintLiveMode(Graphics g, float w, float h, RectangleF plot, int low, int high)
         {
+            if (LiveDualMode)
+            {
+                PaintLiveDualMode(g, w, h, plot, low, high);
+                return;
+            }
+            if (lastLiveDualFlag)
+            {
+                lastLiveDualFlag = false;
+                lastLiveMidiRound = int.MinValue;
+                lastLiveHzTenths = -1;
+                lastLiveCentsInt = int.MinValue;
+            }
             float liveMidi = LiveUserMidi;
             bool voiced = !float.IsNaN(liveMidi);
             int nearest = -1;
@@ -1316,6 +1396,322 @@ namespace VocalTrace
                 g.DrawLine(pLiveGuide, plot.Left, uy, cursor, uy);
                 g.FillEllipse(accBrush, cursor - 4.8f, uy - 4.8f, 9.6f, 9.6f);
             }
+        }
+
+        void PaintLiveDualMode(Graphics g, float w, float h, RectangleF plot, int low, int high)
+        {
+            float micMidi = LiveUserMidi;
+            float refMidi = LiveRefMidi;
+            bool micVoiced = !float.IsNaN(micMidi);
+            bool refVoiced = !float.IsNaN(refMidi);
+            bool bothVoiced = micVoiced && refVoiced;
+
+            int micNearest = -1, refNearest = -1;
+            double micCents = 0, refCents = 0, diffCents = 0;
+            bool micInScale = true, refInScale = true;
+            // In Dual mode, mic NEVER uses Gold (reserved exclusively for loopback!)
+            Brush micBrush = bMuted;
+            Pen micGuidePen = pLiveGuide;
+            if (refVoiced)
+                ScaleGuide.EvaluatePitch(refMidi, ScaleKind, ScaleRoot, out refNearest, out refCents, out refInScale);
+            if (micVoiced)
+            {
+                ScaleGuide.EvaluatePitch(micMidi, ScaleKind, ScaleRoot, out micNearest, out micCents, out micInScale);
+                if (bothVoiced)
+                {
+                    diffCents = (micMidi - refMidi) * 100.0;
+                    if (Math.Abs(diffCents) <= PitchSession.InTuneCents)
+                    { micBrush = bMint; micGuidePen = pLiveGuide; }
+                    else
+                    { micBrush = bCoral; micGuidePen = pLiveGuideCoral; }
+                }
+                else
+                {
+                    double ac = Math.Abs(micCents);
+                    if (!micInScale || ac > 40.0)
+                    { micBrush = bCoral; micGuidePen = pLiveGuideCoral; }
+                    else if (ac <= 25.0)
+                    { micBrush = bMint; micGuidePen = pLiveGuide; }
+                    else
+                    { micBrush = bSky; micGuidePen = pLiveGuideSky; }
+                }
+            }
+
+            // Cache dual header strings (zero steady-state allocations)
+            if (refNearest != lastRefMidiRound || lastLiveJianpu != ShowJianpu || lastLiveKeyRoot != KeyRoot)
+            {
+                lastRefMidiRound = refNearest;
+                cachedRefNote = refNearest < 0 ? "内 —" : "内 " + FormatNote(refNearest);
+            }
+            if (micNearest != lastLiveMidiRound || lastLiveJianpu != ShowJianpu || lastLiveKeyRoot != KeyRoot || !lastLiveDualFlag)
+            {
+                lastLiveMidiRound = micNearest;
+                lastLiveJianpu = ShowJianpu;
+                lastLiveKeyRoot = KeyRoot;
+                lastLiveDualFlag = true;
+                cachedDualMicNote = micNearest < 0 ? "麦 —" : "麦 " + FormatNote(micNearest);
+            }
+            int centsInt = bothVoiced ? (int)Math.Round(diffCents) : (micVoiced ? (int)Math.Round(micCents) : (refVoiced ? (int)Math.Round(refCents) : int.MinValue));
+            bool activeInScale = bothVoiced ? true : (micVoiced ? micInScale : refInScale);
+            if (centsInt != lastLiveCentsInt || lastLiveInScale != activeInScale || lastLiveDualFlag != true)
+            {
+                lastLiveCentsInt = centsInt;
+                lastLiveInScale = activeInScale;
+                if (centsInt == int.MinValue) cachedLiveCents = "—";
+                else if (bothVoiced)
+                {
+                    if (Math.Abs(centsInt) <= 10) cachedLiveCents = "准确";
+                    else if (centsInt > 0) cachedLiveCents = "+" + centsInt + "¢";
+                    else cachedLiveCents = centsInt + "¢";
+                }
+                else if (!activeInScale) cachedLiveCents = "调外";
+                else if (Math.Abs(centsInt) <= 10) cachedLiveCents = "准确";
+                else if (centsInt > 0) cachedLiveCents = "+" + centsInt + "¢";
+                else cachedLiveCents = centsInt + "¢";
+            }
+            if (LiveDualScore != lastDualScoreVal)
+            {
+                lastDualScoreVal = LiveDualScore;
+                cachedDualScore = LiveDualScore >= 0 ? LiveDualScore + "分" : "";
+            }
+
+            // Right-side dual readout: score pill (optional) + "内 X" (Gold) + "麦 Y" (Mint/Coral/Sky)
+            float rightX = w - 18f;
+            float micNoteW = 68f, refNoteW = 68f;
+            g.DrawString(cachedDualMicNote, fSmallBold, micVoiced ? micBrush : bMuted, rightX - micNoteW, 16, StringFormat.GenericTypographic);
+            g.DrawString(cachedRefNote, fSmallBold, refVoiced ? bGold : bMuted, rightX - micNoteW - refNoteW - 4f, 16, StringFormat.GenericTypographic);
+            float readoutLeft = rightX - micNoteW - refNoteW - 10f;
+            if (cachedDualScore.Length > 0 && readoutLeft - 52f >= bdHeaderRight + 80f)
+            {
+                Brush scFg = LiveDualScore >= 80 ? bMint : (LiveDualScore >= 60 ? bGold : bCoral);
+                Brush scBg = LiveDualScore >= 80 ? bScoreMintBg : (LiveDualScore >= 60 ? bScoreGoldBg : bScoreCoralBg);
+                Pen scBd = LiveDualScore >= 80 ? pScoreMint : (LiveDualScore >= 60 ? pScoreGold : pScoreCoral);
+                RectangleF pill = new RectangleF(readoutLeft - 48f, 13f, 44f, 20f);
+                g.SmoothingMode = SmoothingMode.None;
+                g.FillRectangle(scBg, pill);
+                g.DrawRectangle(scBd, pill.X, pill.Y, pill.Width, pill.Height);
+                g.DrawString(cachedDualScore, fSmallBold, scFg, pill, sfCenter);
+                readoutLeft -= 54f;
+            }
+
+            // Compact dual -50c..0c..+50c tuner bar
+            float tunerRight = readoutLeft - 42f;
+            float avail = tunerRight - bdHeaderRight - 14f;
+            float tunerW = Math.Min(148f, Math.Max(0f, avail));
+            float tunerLeft = tunerRight - tunerW;
+            if (tunerW >= 68f)
+            {
+                float ty = 15f, th = 16f, tMid = tunerLeft + tunerW * 0.5f;
+                g.SmoothingMode = SmoothingMode.None;
+                g.FillRectangle(bTunerBg, tunerLeft, ty, tunerW, th);
+                float okHalf = tunerW * (bothVoiced ? 0.35f : 0.25f);
+                g.FillRectangle(bTunerOkZone, tMid - okHalf, ty + 1f, okHalf * 2f, th - 2f);
+                g.DrawRectangle(pTunerTrack, tunerLeft, ty, tunerW, th);
+                g.DrawLine(pTunerCenter, tMid, ty, tMid, ty + th);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                if (bothVoiced)
+                {
+                    DrawDiamond(g, tMid, ty + th * 0.5f, 4.4f);
+                    float frac = (float)Math.Max(-50.0, Math.Min(50.0, diffCents)) / 50f;
+                    float mx = tMid + frac * (tunerW * 0.5f - 5f);
+                    g.FillEllipse(micBrush, mx - 4.5f, ty + th * 0.5f - 4.5f, 9f, 9f);
+                    g.DrawEllipse(pMicDotRing, mx - 4.5f, ty + th * 0.5f - 4.5f, 9f, 9f);
+                }
+                else
+                {
+                    if (refVoiced)
+                    {
+                        float rFrac = (float)Math.Max(-50.0, Math.Min(50.0, refCents)) / 50f;
+                        DrawDiamond(g, tMid + rFrac * (tunerW * 0.5f - 5f), ty + th * 0.5f, 4.4f);
+                    }
+                    if (micVoiced)
+                    {
+                        float mFrac = (float)Math.Max(-50.0, Math.Min(50.0, micCents)) / 50f;
+                        float mx = tMid + mFrac * (tunerW * 0.5f - 5f);
+                        g.FillEllipse(micBrush, mx - 4.5f, ty + th * 0.5f - 4.5f, 9f, 9f);
+                        g.DrawEllipse(pMicDotRing, mx - 4.5f, ty + th * 0.5f - 4.5f, 9f, 9f);
+                    }
+                }
+                Brush cBr = bothVoiced ? micBrush : (micVoiced ? micBrush : (refVoiced ? bGold : bMuted));
+                g.DrawString(cachedLiveCents, fSmallBold, cBr, tunerRight + 6f, 16, StringFormat.GenericTypographic);
+            }
+            if (LivePaused && (tunerW < 68f || tunerLeft - bdHeaderRight >= 68f))
+            {
+                float px = tunerW >= 68f ? Math.Max(bdHeaderRight + 2f, tunerLeft - 66f) : bdHeaderRight + 2f;
+                g.DrawString("❚❚ 已冻结", fSmallBold, bGold, px, 16, StringFormat.GenericTypographic);
+            }
+
+            float spacing = plot.Height / (high - low);
+            double left = LeftTime, span = Span;
+            float invSpan = (float)(plot.Width / span);
+
+            // Highlight active piano keys (Gold for loopback, Mint/Coral/Sky for mic)
+            g.SmoothingMode = SmoothingMode.None;
+            if (ShowPianoKeys)
+            {
+                if (refVoiced && refNearest >= low && refNearest < high)
+                    DrawActivePianoKey(g, plot, low, spacing, refNearest, bGold);
+                if (micVoiced && micNearest >= low && micNearest < high)
+                {
+                    DrawActivePianoKey(g, plot, low, spacing, micNearest, micBrush);
+                    if (refVoiced && micNearest == refNearest)
+                    {
+                        float ky = Math.Max(plot.Top, plot.Bottom - (float)(micNearest - low) * spacing - spacing * .5f);
+                        float kh = Math.Min(plot.Bottom, plot.Bottom - (float)(micNearest - low) * spacing + spacing * .5f) - ky;
+                        if (kh > 0.5f) g.FillRectangle(bGold, 50, ky, 4f, kh);
+                    }
+                }
+            }
+
+            // Scrolling vertical time gridlines & labels (t >= 0)
+            double tick = span <= 5 ? .5 : span <= 12 ? 1 : 2;
+            bool tickFrac = tick < 1;
+            double tStart = Math.Ceiling(Math.Max(0.0, left) / tick) * tick;
+            for (double t = tStart; t <= left + span + .000001; t += tick)
+            {
+                float x = plot.Left + (float)(t - left) * invSpan;
+                g.DrawLine(pMinor, x, plot.Top, x, plot.Bottom);
+                g.DrawString(GetCachedTimeTick(t, tickFrac), fAxis, bMuted,
+                    Math.Min(w - 44, Math.Max(plot.Left - 12, x - 14)), plot.Bottom + 6);
+            }
+
+            // Clipped dual curves: loopback bottom layer (wide amber ribbon), mic top layer (crisp thin line)
+            GraphicsState state = g.Save();
+            g.SetClip(plot);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+
+            if (LiveRefTrack != null && LiveRefTrack.Count > 0)
+            {
+                double winStart = Math.Max(LiveRefTrack.OriginSeconds, left);
+                double winEnd = Math.Min(LiveRefTrack.Duration, left + span);
+                int first = Math.Max(0, LiveRefTrack.IndexOf(winStart) - 1);
+                int end = Math.Min(LiveRefTrack.Count, LiveRefTrack.IndexOf(winEnd) + 2);
+                float[] data = LiveRefTrack.Pitches;
+                double origin = LiveRefTrack.OriginSeconds;
+                int rLen = 0;
+                float rPrev = 0f;
+                for (int i = first; i < end; i++)
+                {
+                    float p = data[i];
+                    if (float.IsNaN(p))
+                    {
+                        if (rLen > 0) { FlushLoopbackPoly(g, rLen); rLen = 0; }
+                        continue;
+                    }
+                    var at = new PointF(plot.Left + (float)(origin + i * LivePitchTrack.Step - left) * invSpan,
+                                        plot.Bottom - (p - low) * spacing);
+                    if (rLen > 0 && Math.Abs(p - rPrev) >= 2.0f)
+                    {
+                        FlushLoopbackPoly(g, rLen);
+                        rLen = 0;
+                    }
+                    if (rLen >= polyBuf.Length)
+                    {
+                        FlushLoopbackPoly(g, rLen);
+                        polyBuf[0] = polyBuf[rLen - 1];
+                        rLen = 1;
+                    }
+                    AppendDecimated(at, ref rLen);
+                    rPrev = p;
+                }
+                if (rLen > 0) FlushLoopbackPoly(g, rLen);
+            }
+
+            if (LiveTrack != null && LiveTrack.Count > 0)
+            {
+                double winStart = Math.Max(LiveTrack.OriginSeconds, left);
+                double winEnd = Math.Min(LiveTrack.Duration, left + span);
+                int first = Math.Max(0, LiveTrack.IndexOf(winStart) - 1);
+                int end = Math.Min(LiveTrack.Count, LiveTrack.IndexOf(winEnd) + 2);
+                float[] data = LiveTrack.Pitches;
+                double origin = LiveTrack.OriginSeconds;
+                int uLen = 0, uCol = -1;
+                float uPrev = 0f;
+                for (int i = first; i < end; i++)
+                {
+                    float p = data[i];
+                    if (float.IsNaN(p))
+                    {
+                        if (uLen > 0) { FlushUserPoly(g, uCol, uLen); uLen = 0; }
+                        continue;
+                    }
+                    double t = origin + i * LivePitchTrack.Step;
+                    float rp = LiveRefTrack != null ? LiveRefTrack.At(t) : float.NaN;
+                    int col = float.IsNaN(rp) ? 2 : (Math.Abs(p - rp) * 100.0 <= PitchSession.InTuneCents ? 0 : 1);
+                    var at = new PointF(plot.Left + (float)(t - left) * invSpan,
+                                        plot.Bottom - (p - low) * spacing);
+                    if (uLen > 0 && (Math.Abs(p - uPrev) >= 2.0f || col != uCol))
+                    {
+                        if (Math.Abs(p - uPrev) < 2.0f && uLen < polyBuf.Length) polyBuf[uLen++] = at;
+                        FlushUserPoly(g, uCol, uLen);
+                        uLen = 0;
+                    }
+                    if (uLen >= polyBuf.Length)
+                    {
+                        FlushUserPoly(g, uCol, uLen);
+                        polyBuf[0] = polyBuf[uLen - 1];
+                        uLen = 1;
+                    }
+                    uCol = col;
+                    AppendDecimated(at, ref uLen);
+                    uPrev = p;
+                }
+                if (uLen > 0) FlushUserPoly(g, uCol, uLen);
+            }
+            g.Restore(state);
+
+            // Playhead & distinct markers: hollow gold diamond (loopback) + filled ringed circle (mic)
+            float cursor = Math.Max(plot.Left, Math.Min(plot.Right, plot.Left + (float)(Seconds - left) * invSpan));
+            float cursorTop = plot.Top - 2f;
+            g.SmoothingMode = SmoothingMode.None;
+            g.DrawLine(pCursor, cursor, cursorTop, cursor, plot.Bottom);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            playheadTri[0].X = cursor - 4.5f; playheadTri[0].Y = cursorTop - 4f;
+            playheadTri[1].X = cursor + 4.5f; playheadTri[1].Y = cursorTop - 4f;
+            playheadTri[2].X = cursor;        playheadTri[2].Y = cursorTop + 3f;
+            g.FillPolygon(bMint, playheadTri);
+
+            if (!LivePaused)
+            {
+                if (refVoiced)
+                {
+                    float ry = Math.Max(plot.Top, Math.Min(plot.Bottom, plot.Bottom - (refMidi - low) * spacing));
+                    g.DrawLine(pLoopbackGuide, plot.Left, ry, cursor, ry);
+                    DrawDiamond(g, cursor, ry, 5.8f);
+                }
+                if (micVoiced)
+                {
+                    float uy = Math.Max(plot.Top, Math.Min(plot.Bottom, plot.Bottom - (micMidi - low) * spacing));
+                    g.DrawLine(micGuidePen, plot.Left, uy, cursor, uy);
+                    g.FillEllipse(micBrush, cursor - 5.0f, uy - 5.0f, 10.0f, 10.0f);
+                    g.DrawEllipse(pMicDotRing, cursor - 5.0f, uy - 5.0f, 10.0f, 10.0f);
+                }
+            }
+        }
+
+        void DrawDiamond(Graphics g, float cx, float cy, float r)
+        {
+            diamondPts[0].X = cx;     diamondPts[0].Y = cy - r;
+            diamondPts[1].X = cx + r; diamondPts[1].Y = cy;
+            diamondPts[2].X = cx;     diamondPts[2].Y = cy + r;
+            diamondPts[3].X = cx - r; diamondPts[3].Y = cy;
+            g.FillPolygon(bLoopbackFill, diamondPts);
+            g.DrawPolygon(pLoopbackDiamond, diamondPts);
+        }
+
+        void FlushLoopbackPoly(Graphics g, int count)
+        {
+            if (count <= 0) return;
+            if (count == 1)
+            {
+                DrawDiamond(g, polyBuf[0].X, polyBuf[0].Y, 3.8f);
+                return;
+            }
+            var pts = polyPool[count];
+            if (pts == null) { pts = new PointF[count]; polyPool[count] = pts; }
+            Array.Copy(polyBuf, 0, pts, 0, count);
+            g.DrawLines(pLoopbackHalo, pts);
+            g.DrawLines(pLoopbackCore, pts);
         }
 
         void FlushLivePoly(Graphics g, int colorIdx, int count)
@@ -1618,8 +2014,8 @@ namespace VocalTrace
                 bInk.Dispose(); bMuted.Dispose(); bGold.Dispose(); bMint.Dispose(); bCoral.Dispose(); bSky.Dispose(); bLavender.Dispose(); bPage.Dispose();
                 bNoteBar.Dispose(); bRefNoteFill.Dispose(); bRefChordFill.Dispose(); bRefChordDiff.Dispose(); bLyricPillBg.Dispose(); bLyricActiveBg.Dispose(); bLoopFill.Dispose(); bChordActive.Dispose(); bChordIdle.Dispose();
                 bScoreMintBg.Dispose(); bScoreGoldBg.Dispose(); bScoreCoralBg.Dispose();
-                bScaleTonicRow.Dispose(); bScaleDegreeRow.Dispose(); bOutOfScaleRow.Dispose(); bScaleDegText.Dispose(); bTunerBg.Dispose(); bTunerOkZone.Dispose();
-                pMinor.Dispose(); pScaleTonic.Dispose(); pScaleDegree.Dispose(); pScaleOut.Dispose(); pLiveGuide.Dispose(); pTunerTrack.Dispose(); pTunerCenter.Dispose();
+                bScaleTonicRow.Dispose(); bScaleDegreeRow.Dispose(); bOutOfScaleRow.Dispose(); bScaleDegText.Dispose(); bTunerBg.Dispose(); bTunerOkZone.Dispose(); bLoopbackFill.Dispose();
+                pMinor.Dispose(); pScaleTonic.Dispose(); pScaleDegree.Dispose(); pScaleOut.Dispose(); pLiveGuide.Dispose(); pLoopbackHalo.Dispose(); pLoopbackCore.Dispose(); pLoopbackGuide.Dispose(); pLoopbackDiamond.Dispose(); pMicDotRing.Dispose(); pLiveGuideCoral.Dispose(); pLiveGuideSky.Dispose(); pTunerTrack.Dispose(); pTunerCenter.Dispose();
                 pKeyBorder.Dispose(); pCursor.Dispose(); pLoopDash.Dispose();
                 pBeat.Dispose(); pUp.Dispose(); pDown.Dispose();
                 pChordActive.Dispose(); pChordIdle.Dispose(); pRefNote.Dispose(); pRefChord.Dispose(); pRefChordDiff.Dispose(); pLyricActive.Dispose(); pMelisma.Dispose(); pScoreMint.Dispose(); pScoreGold.Dispose(); pScoreCoral.Dispose();

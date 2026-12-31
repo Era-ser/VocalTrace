@@ -128,7 +128,8 @@ namespace VocalTrace
     internal enum LiveInputSource
     {
         Microphone = 0,
-        SystemLoopback = 1
+        SystemLoopback = 1,
+        Dual = 2
     }
 
     internal sealed class AudioDeviceInfo
