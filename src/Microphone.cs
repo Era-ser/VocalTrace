@@ -46,10 +46,19 @@ namespace VocalTrace
             lastRecordedMidi = float.NaN;
         }
 
-        public static double FrameAccuracy(float userMidi, float refMidi)
+        public static double PitchDeltaCents(float userMidi, float refMidi, bool octaveEquivalent = false)
         {
             if (float.IsNaN(userMidi) || float.IsNaN(refMidi)) return double.NaN;
-            double cents = Math.Abs((userMidi - refMidi) * 100.0);
+            double delta = userMidi - refMidi;
+            if (octaveEquivalent) delta -= 12.0 * Math.Round(delta / 12.0);
+            return delta * 100.0;
+        }
+
+        public static double FrameAccuracy(float userMidi, float refMidi, bool octaveEquivalent = false)
+        {
+            double delta = PitchDeltaCents(userMidi, refMidi, octaveEquivalent);
+            if (double.IsNaN(delta)) return double.NaN;
+            double cents = Math.Abs(delta);
             if (cents <= InTuneCents) return 1.0;
             if (cents <= 100.0) return 1.0 - 0.6 * (cents - InTuneCents) / (100.0 - InTuneCents);
             if (cents <= 200.0) return 0.4 * (1.0 - (cents - 100.0) / 100.0);
@@ -155,6 +164,8 @@ namespace VocalTrace
         readonly float[] window = new float[PitchTracker.Window];
         readonly double[] diff = new double[PitchTracker.MaxLag + 1];
         readonly double[] norm = new double[PitchTracker.MaxLag + 1];
+        LiveVocalSeparator vocals;
+        public volatile bool VocalFocus;
         float[] pcmScratch = new float[1024];
         PitchTracker.Biquad highPass = PitchTracker.Biquad.HighPass(PitchTracker.Rate, 85);
         PitchTracker.Biquad lowPass = PitchTracker.Biquad.LowPass(PitchTracker.Rate, 3000);
@@ -162,6 +173,14 @@ namespace VocalTrace
         double lastReceived = double.NaN;
         float older = float.NaN;
         int filled;
+
+        // Called once before loopback capture starts. The microphone never
+        // allocates a separator. Only the audio thread touches the DSP state.
+        public void ConfigureLoopback(bool vocalFocus)
+        {
+            vocals = new LiveVocalSeparator();
+            VocalFocus = vocalFocus;
+        }
 
         public bool TryRead(out LivePitchFrame frame)
         {
@@ -183,10 +202,10 @@ namespace VocalTrace
                 short sample = (short)(pcm[2 * i] | (pcm[2 * i + 1] << 8));
                 pcmScratch[i] = sample / 32768f;
             }
-            PushFloats(pcmScratch, samples, received, false);
+            PushFloats(pcmScratch, samples, received);
         }
 
-        public void PushFloats(float[] pcm, int count, double received, bool suppressVoicing = false)
+        public void PushFloats(float[] pcm, int count, double received, float[] side = null)
         {
             if (count <= 0) return;
             if (!double.IsNaN(lastReceived) && received - lastReceived > 0.25)
@@ -197,6 +216,7 @@ namespace VocalTrace
                 previous = new LivePitchFrame(float.NaN, double.NaN);
                 highPass = PitchTracker.Biquad.HighPass(PitchTracker.Rate, 85);
                 lowPass = PitchTracker.Biquad.LowPass(PitchTracker.Rate, 3000);
+                if (vocals != null) vocals.Reset();
             }
             lastReceived = received;
 
@@ -209,11 +229,19 @@ namespace VocalTrace
                 if (i >= count - shift) window[window.Length - count + i] = v;
                 sq += v * v;
             }
+            // Keep Side aligned even in raw mode so switching needs no warm-up.
+            if (vocals != null && side != null) vocals.AppendSide(side, count);
             filled = Math.Min(window.Length, filled + count);
             if (filled < window.Length) return;
-            float est = (!suppressVoicing && sq / count > 0.003 * 0.003)
-                ? PitchTracker.Estimate(window, diff, norm)
-                : float.NaN;
+            bool focus = vocals != null && VocalFocus;
+            float est = float.NaN;
+            if (sq / count > 0.003 * 0.003)
+            {
+                float[] signal = focus ? vocals.Separate(window, side != null) : window;
+                if (signal != null) est = PitchTracker.Estimate(signal, diff, norm);
+            }
+            if (vocals != null && !focus) vocals.BreakPhrase(true);
+            else if (vocals != null && float.IsNaN(est)) vocals.BreakPhrase(false);
 
             // A three-point median describes the middle window. Use its actual timestamp,
             // including on voiced/unvoiced boundaries where the median is undefined.
@@ -222,6 +250,8 @@ namespace VocalTrace
                 float mid = previous.Midi;
                 if (!float.IsNaN(older) && !float.IsNaN(mid) && !float.IsNaN(est))
                     mid = Math.Max(Math.Min(older, mid), Math.Min(Math.Max(older, mid), est));
+                else if (focus && !(Math.Abs(older - mid) < 2.5f || Math.Abs(est - mid) < 2.5f))
+                    mid = float.NaN; // Ignore isolated attacks at the edges of a phrase.
                 lock (pending)
                 {
                     if (pending.Count == 32) pending.Dequeue();
@@ -245,15 +275,14 @@ namespace VocalTrace
         readonly int bytesPerSample;
         readonly int frameBytes;
         readonly bool isFloat;
-        readonly bool vocalFocus;
         readonly double ratio;
 
         readonly bool useAntiAlias;
         PitchTracker.Biquad aaMid1, aaMid2;
         PitchTracker.Biquad aaSide1, aaSide2;
         readonly float[] outMid = new float[BlockSamples];
+        readonly float[] outSide;
         int outCount;
-        double midSq, sideSq;
         double phase;
         float prevMid, prevSide;
         bool hasPrev;
@@ -264,9 +293,9 @@ namespace VocalTrace
             if (format == null) throw new ArgumentNullException("format");
             if (target == null) throw new ArgumentNullException("target");
             this.target = target;
-            this.vocalFocus = vocalFocus;
             captureRate = format.SampleRate;
             channels = Math.Max(1, format.Channels);
+            if (channels >= 2) outSide = new float[BlockSamples];
             bitsPerSample = format.BitsPerSample;
             bytesPerSample = Math.Max(1, bitsPerSample / 8);
             frameBytes = format.BlockAlign > 0 ? format.BlockAlign : channels * bytesPerSample;
@@ -296,6 +325,7 @@ namespace VocalTrace
             if (isFloat && bitsPerSample != 32)
                 throw new NotSupportedException("不支持的浮点位深：" + bitsPerSample + " bit");
 
+            target.ConfigureLoopback(vocalFocus);
             ResetFilters();
         }
 
@@ -305,7 +335,7 @@ namespace VocalTrace
             {
                 aaMid1 = PitchTracker.Biquad.LowPass(captureRate, 3600.0);
                 aaMid2 = PitchTracker.Biquad.LowPass(captureRate, 3600.0);
-                if (vocalFocus && channels >= 2)
+                if (outSide != null)
                 {
                     aaSide1 = PitchTracker.Biquad.LowPass(captureRate, 3600.0);
                     aaSide2 = PitchTracker.Biquad.LowPass(captureRate, 3600.0);
@@ -337,15 +367,13 @@ namespace VocalTrace
             if (!double.IsNaN(lastPacketTime) && received - lastPacketTime > 0.25)
             {
                 outCount = 0;
-                midSq = 0;
-                sideSq = 0;
                 phase = 0;
                 hasPrev = false;
                 ResetFilters();
             }
             lastPacketTime = received;
 
-            bool useSide = vocalFocus && channels >= 2;
+            bool useSide = outSide != null;
             for (int f = 0; f < frames; f++)
             {
                 int baseOff = f * frameBytes;
@@ -388,23 +416,14 @@ namespace VocalTrace
                 while (phase <= 1.0)
                 {
                     float frac = (float)phase;
-                    float sm = prevMid + (mid - prevMid) * frac;
-                    outMid[outCount] = sm;
-                    midSq += sm * sm;
-                    if (useSide)
-                    {
-                        float ss = prevSide + (side - prevSide) * frac;
-                        sideSq += ss * ss;
-                    }
+                    outMid[outCount] = prevMid + (mid - prevMid) * frac;
+                    if (useSide) outSide[outCount] = prevSide + (side - prevSide) * frac;
                     outCount++;
                     if (outCount == BlockSamples)
                     {
                         double blockTime = received - Math.Max(0, frames - 1 - f) / (double)captureRate;
-                        bool suppress = useSide && sideSq > midSq * 0.90;
-                        target.PushFloats(outMid, BlockSamples, blockTime, suppress);
+                        target.PushFloats(outMid, BlockSamples, blockTime, outSide);
                         outCount = 0;
-                        midSq = 0;
-                        sideSq = 0;
                     }
                     phase += ratio;
                 }
@@ -438,6 +457,7 @@ namespace VocalTrace
             }
         }
         public bool TryRead(out LivePitchFrame frame) { return buffer.TryRead(out frame); }
+        public void SetVocalFocus(bool enabled) { buffer.VocalFocus = enabled; }
         public static bool HasMicrophone { get { return WaveInEvent.DeviceCount > 0; } }
 
         public static List<AudioDeviceInfo> ListMicrophones()
@@ -532,7 +552,7 @@ namespace VocalTrace
             }
         }
 
-        public void StartLoopback(string deviceId = null, bool vocalFocus = false)
+        public void StartLoopback(string deviceId = null, bool vocalFocus = true)
         {
             lock (sync)
             {
@@ -831,6 +851,23 @@ namespace VocalTrace
             int idx = IndexOf(seconds);
             if (idx < 0 || idx >= validCount) return float.NaN;
             return pitches[idx];
+        }
+
+        public float AtNearest(double seconds, double tolerance)
+        {
+            float exact = At(seconds);
+            if (!float.IsNaN(exact) || tolerance <= 0) return exact;
+            int center = IndexOf(seconds);
+            int maxStep = (int)Math.Ceiling(tolerance / Step);
+            for (int d = 1; d <= maxStep; d++)
+            {
+                if (d * Step > tolerance + 1e-9) break;
+                int lo = center - d;
+                if (lo >= 0 && lo < validCount && !float.IsNaN(pitches[lo])) return pitches[lo];
+                int hi = center + d;
+                if (hi >= 0 && hi < validCount && !float.IsNaN(pitches[hi])) return pitches[hi];
+            }
+            return float.NaN;
         }
 
         void EnsureIndex(int idx)

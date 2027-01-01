@@ -20,12 +20,18 @@ namespace VocalTrace
 
         public static void Run(string source)
         {
-            TestLiveFrames();
-            TestLoopbackResamplerAndSilenceReset();
-            TestScaleGuideAndLiveTrack();
-            TestDualLiveMode();
+            RunLive();
             TestExport();
             TestCacheUpgrade(source);
+        }
+
+        public static void RunLive()
+        {
+            TestLiveFrames();
+            TestLoopbackResamplerAndSilenceReset();
+            LiveVocalTests.Run();
+            TestScaleGuideAndLiveTrack();
+            TestDualLiveMode();
         }
 
         static void TestLiveFrames()
@@ -459,6 +465,15 @@ namespace VocalTrace
             double sharpAcc = PitchSession.FrameAccuracy(69.65f, 69.0f);
             Check(inTuneAcc > 0.99 && sharpAcc < 0.80, "Dual FrameAccuracy sanity failed: in=" + inTuneAcc + " sharp=" + sharpAcc);
 
+            // Octave equivalence delta & accuracy checks
+            Check(Math.Abs(PitchSession.PitchDeltaCents(57.10f, 69.0f, false) + 1190.0) < 0.05, "Raw delta -1190c");
+            Check(PitchSession.FrameAccuracy(57.10f, 69.0f, false) == 0.0, "Raw octave accuracy should be 0");
+            Check(Math.Abs(PitchSession.PitchDeltaCents(57.10f, 69.0f, true) - 10.0) < 0.05, "Octave-eq delta +10c");
+            Check(PitchSession.FrameAccuracy(57.10f, 69.0f, true) == 1.0, "Octave-eq A3+10c vs A4 should score 1");
+            Check(Math.Abs(PitchSession.PitchDeltaCents(80.85f, 69.0f, true) + 15.0) < 0.05, "Octave-eq delta -15c");
+            Check(PitchSession.FrameAccuracy(80.85f, 69.0f, true) == 1.0, "Octave-eq A5-15c vs A4 should score 1");
+            Check(PitchSession.FrameAccuracy(63.0f, 69.0f, true) == 0.0, "Octave-eq tritone should score 0");
+
             using (var chart = new PitchChart())
             using (var bmp = new Bitmap(1600, 700, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
             using (var g = Graphics.FromImage(bmp))
@@ -494,7 +509,109 @@ namespace VocalTrace
                 Check(meanMs < 6.0, "Dual live PitchChart render too slow: " + meanMs.ToString("F2") + " ms/frame");
                 Check(g0Delta == 0, "Dual live PitchChart allocated GC Gen0=" + g0Delta);
                 Console.WriteLine("PASS: Dual live mode (loopback diamond/gold band + mic circle/thin line) 1600x700 render " + meanMs.ToString("F2") + " ms/frame, Gen0=" + g0Delta + ".");
+
+                // Single-to-dual transition cache refresh & wide deviation formatting
+                chart.LiveDualMode = false;
+                chart.LiveVocalFocus = true;
+                chart.LiveUserMidi = 69.05f;
+                onPaint.Invoke(chart, new object[] { pe });
+                var centsField = typeof(PitchChart).GetField("cachedLiveCents", BindingFlags.Instance | BindingFlags.NonPublic);
+                chart.LiveDualMode = true;
+                chart.LiveUserMidi = 72.5f; // +3.5st above A4
+                chart.LiveRefMidi = 69.0f;
+                onPaint.Invoke(chart, new object[] { pe });
+                Check((string)centsField.GetValue(chart) == "+3.5st",
+                    "Dual wide deviation cache/format failed: " + centsField.GetValue(chart));
+                chart.LiveUserMidi = 81.0f; // +12st above A4
+                onPaint.Invoke(chart, new object[] { pe });
+                Check((string)centsField.GetValue(chart) == "+12st",
+                    "Dual octave deviation format failed: " + centsField.GetValue(chart));
+
+                // Octave-equivalent display & zero-GC check
+                chart.LiveDualOctaveEquiv = true;
+                chart.LiveUserMidi = 57.15f; // A3 + 15c vs A4 -> +15c
+                chart.LiveRefMidi = 69.0f;
+                onPaint.Invoke(chart, new object[] { pe });
+                Check((string)centsField.GetValue(chart) == "+15¢",
+                    "Dual octave-equiv cents format failed: " + centsField.GetValue(chart));
+                int g0EqBefore = GC.CollectionCount(0);
+                for (int i = 0; i < 60; i++)
+                {
+                    chart.Seconds = 2.0 + i * 0.016;
+                    onPaint.Invoke(chart, new object[] { pe });
+                }
+                Check(GC.CollectionCount(0) - g0EqBefore == 0, "Dual octave-equiv render allocated GC Gen0");
             }
+
+            // LivePitchTrack.AtNearest across unbridged >= 2.5 semitone jump
+            var jumpTrack = new LivePitchTrack();
+            jumpTrack.Record(0.10, 60f);
+            jumpTrack.Record(0.14, 65f); // >= 2.5 st jump, 0.11..0.13 remain NaN
+            Check(Math.Abs(jumpTrack.AtNearest(0.10, 0.030) - 60f) < 0.01f, "AtNearest exact hit");
+            Check(Math.Abs(jumpTrack.AtNearest(0.12, 0.030) - 60f) < 0.01f, "AtNearest 20ms neighbor hit");
+            Check(float.IsNaN(jumpTrack.AtNearest(0.20, 0.030)), "AtNearest must return NaN beyond tolerance");
+
+            // Dual mic latency alignment helper
+            double aligned = Studio.AlignDualMicTime(5.0, 10.0, 9.95, 100);
+            Check(Math.Abs(aligned - 4.85) < 1e-9, "AlignDualMicTime 100ms shift failed: " + aligned);
+            double early = Studio.AlignDualMicTime(0.05, 10.0, 9.95, 100);
+            Check(early < 0.0, "AlignDualMicTime should go negative before t=0: " + early);
+
+            // Studio.ToggleLivePause must toggle seek.Enabled (false -> true -> false)
+            // Run on an STA thread because Studio enables OLE drag-and-drop.
+            Exception staError = null;
+            var sta = new Thread((ThreadStart)delegate {
+                try
+                {
+                    using (var ui = new Studio(null, 0f))
+                    {
+                        const BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic;
+                        var seekCtrl = (Control)typeof(Studio).GetField("seek", bf).GetValue(ui);
+                        typeof(Studio).GetField("liveMode", bf).SetValue(ui, true);
+                        typeof(Studio).GetField("livePaused", bf).SetValue(ui, false);
+                        var updateActions = typeof(Studio).GetMethod("UpdateActions", bf);
+                        var togglePause = typeof(Studio).GetMethod("ToggleLivePause", bf);
+                        updateActions.Invoke(ui, null);
+                        Check(!seekCtrl.Enabled, "seek should be disabled while live running");
+                        togglePause.Invoke(ui, null);
+                        Check(seekCtrl.Enabled, "seek should be enabled while live frozen");
+                        togglePause.Invoke(ui, null);
+                        Check(!seekCtrl.Enabled, "seek should be disabled after live resume");
+                        typeof(Studio).GetField("liveMode", bf).SetValue(ui, false);
+
+                        // Dual octave-equivalent menu toggle & live score recalculation
+                        var chartCtrl = (PitchChart)typeof(Studio).GetField("chart", bf).GetValue(ui);
+                        var lTrack = (LivePitchTrack)typeof(Studio).GetField("liveTrack", bf).GetValue(ui);
+                        var rTrack = (LivePitchTrack)typeof(Studio).GetField("loopbackTrack", bf).GetValue(ui);
+                        lTrack.Reset(); rTrack.Reset();
+                        for (int i = 0; i < 40; i++)
+                        {
+                            double t = i * 0.025;
+                            lTrack.Record(t, 57.05f); // A3 (+5c)
+                            rTrack.Record(t, 69.00f); // A4
+                        }
+                        typeof(Studio).GetField("liveMode", bf).SetValue(ui, true);
+                        typeof(Studio).GetField("liveSource", bf).SetValue(ui, LiveInputSource.Dual);
+                        typeof(Studio).GetMethod("BuildLiveMenu", bf).Invoke(ui, null);
+                        var liveMenu = (ContextMenuStrip)typeof(Studio).GetField("liveMenu", bf).GetValue(ui);
+                        var octItem = (ToolStripMenuItem)liveMenu.Items["DualOctaveEquivalent"];
+                        Check(octItem != null && !octItem.Checked, "DualOctaveEquivalent menu item missing or default on");
+                        octItem.PerformClick();
+                        Check(chartCtrl.LiveDualOctaveEquiv && chartCtrl.LiveDualScore == 100,
+                            "Octave-equiv on should recalculate score=100, got " + chartCtrl.LiveDualScore);
+                        octItem.PerformClick();
+                        Check(!chartCtrl.LiveDualOctaveEquiv && chartCtrl.LiveDualScore == 0,
+                            "Octave-equiv off should recalculate score=0, got " + chartCtrl.LiveDualScore);
+                        typeof(Studio).GetField("liveMode", bf).SetValue(ui, false);
+                    }
+                }
+                catch (Exception ex) { staError = ex; }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+            if (staError != null) throw staError;
+            Console.WriteLine("PASS: Dual live regression checks (AtNearest, AlignDualMicTime, wide cents cache, ToggleLivePause seek.Enabled).");
         }
     }
 }

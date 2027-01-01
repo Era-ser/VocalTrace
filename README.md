@@ -18,7 +18,7 @@
 - **RMVPE + SwiftF0 + YIN 混合音高识别**：在 MIR-1K 盲测（9 位未见歌手）上，0 dB 混音 OA 达 **93.12%**、-3 dB 强伴奏混音 OA 达 **91.07%**；缺失模型时自动按 `RMVPE + SwiftF0 → SwiftF0 → CREPE-Tiny → YIN` 逐级回退。
 - **实时测音（麦克风 + 电脑内录）与音阶参考线**：
   - 纯 YIN 极低延迟实时追踪麦克风人声。
-  - 基于 **WASAPI Loopback** 实时捕获电脑系统声音，支持指定播放/麦克风设备与「内录中置人声优先（抑制左右伴奏）」开关。
+  - 基于 **WASAPI Loopback** 采集系统声音。电脑内录和双路跟唱默认开启「内录快速人声分离」，按频段抑制伴奏并提取主唱谐波，再用 YIN 测音。可随时切换回原始混音。
   - 实时 `-50¢ .. +50¢` 音分调音条与音阶参考线（自然大调 / 自然小调 / 大调五声 / 小调五声 / 十二半音 × 12 调）。
 - **吉他和弦、拍点、扫弦与 Capo**：分离伴奏轨上识别 72 种常用和弦、BPM 拍点与上下扫弦方向/力度；支持 Capo 智能推荐、变调联动以及双轨（人声 + 钢弦吉他扫弦）MIDI 与文字和弦谱导出。
 - **歌词逐字对齐（声学 + SenseVoice AI）**：支持增强 LRC、ASS 卡拉 OK、MusicXML 歌词、普通 `.lrc` 与纯文本/日文假名拍注音；内置本地 SenseVoiceSmall（中/日/英/粤语）CTC 强制对齐与自动听写。
@@ -49,6 +49,8 @@ powershell -ExecutionPolicy Bypass -File tools\setup_deps.ps1 -IncludeDirectML
 .\test.cmd
 # 或仅运行分析测试
 .\test.cmd --analysis
+# 仅测试实时测音和双路显示，无需下载模型
+.\test.cmd --live
 ```
 
 > 说明：本仓库不提交超过 GitHub 限制的大体积模型权重（如 `sense-voice/model.int8.onnx` 为 228 MB）及第三方原生 DLL/EXE。详细清单与 SHA-256 见 [models/README.md](models/README.md) 与 [engine/README.md](engine/README.md)。

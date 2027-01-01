@@ -58,6 +58,8 @@ namespace VocalTrace
         public bool MicActive;
         public bool LiveMode;
         public bool LiveDualMode;
+        public bool LiveDualOctaveEquiv;
+        public bool LiveVocalFocus;
         public bool LivePaused;
         public LivePitchTrack LiveTrack;
         public LivePitchTrack LiveRefTrack;
@@ -200,7 +202,7 @@ namespace VocalTrace
         ScaleGuideKind bdScaleKind;
         float bdScale, bdHeaderRight=236f;
         string bdLiveSourceLabel;
-        bool bdPiano, bdJianpu, bdChord, bdLyrics, bdMicLegend, bdStrums, bdRefAny, bdRefChords, bdLiveMode, bdLiveDualMode;
+        bool bdPiano, bdJianpu, bdChord, bdLyrics, bdMicLegend, bdStrums, bdRefAny, bdRefChords, bdLiveMode, bdLiveDualMode, bdLiveDualOctaveEquiv, bdLiveVocalFocus;
 
         // Cached fretboard card bitmap (value-equality key, zero string allocations!)
         Bitmap fretCard;
@@ -395,7 +397,8 @@ namespace VocalTrace
                 bdKeyRoot == KeyRoot && bdChord == ch && bdLyrics == ly && bdCapo == GuitarCapo &&
                 bdMicLegend == showMicLegend && bdStrums == st && bdRefAny == ra && bdRefChords == rc &&
                 bdScaleKind == ScaleKind && bdScaleRoot == ScaleRoot && bdLiveMode == LiveMode &&
-                bdLiveDualMode == LiveDualMode && bdLiveSourceLabel == LiveSourceLabel)
+                bdLiveDualMode == LiveDualMode && bdLiveDualOctaveEquiv == LiveDualOctaveEquiv &&
+                bdLiveVocalFocus == LiveVocalFocus && bdLiveSourceLabel == LiveSourceLabel)
                 return;
 
             if (backdrop != null) { backdrop.Dispose(); backdrop = null; }
@@ -405,7 +408,8 @@ namespace VocalTrace
             bdChord = ch; bdLyrics = ly; bdCapo = GuitarCapo; bdMicLegend = showMicLegend;
             bdStrums = st; bdRefAny = ra; bdRefChords = rc;
             bdScaleKind = ScaleKind; bdScaleRoot = ScaleRoot; bdLiveMode = LiveMode;
-            bdLiveDualMode = LiveDualMode; bdLiveSourceLabel = LiveSourceLabel;
+            bdLiveDualMode = LiveDualMode; bdLiveDualOctaveEquiv = LiveDualOctaveEquiv;
+            bdLiveVocalFocus = LiveVocalFocus; bdLiveSourceLabel = LiveSourceLabel;
 
             using (Graphics g = Graphics.FromImage(backdrop))
             {
@@ -454,6 +458,11 @@ namespace VocalTrace
                             g.DrawString(sTag, fSmallBold, bMuted, lx, 16, StringFormat.GenericTypographic);
                             lx += g.MeasureString(sTag, fSmallBold, 120, StringFormat.GenericTypographic).Width + 8f;
                         }
+                        if (LiveDualOctaveEquiv)
+                        {
+                            g.DrawString("八度等效", fSmallBold, bSky, lx, 16, StringFormat.GenericTypographic);
+                            lx += g.MeasureString("八度等效", fSmallBold, 80, StringFormat.GenericTypographic).Width + 8f;
+                        }
                         bdHeaderRight = lx + 4f;
                     }
                     else
@@ -462,7 +471,7 @@ namespace VocalTrace
                         string hdrTitle = "实时音高 · " + src;
                         g.DrawString(hdrTitle, fHeader, bInk, 19, 14, StringFormat.GenericTypographic);
                         float titleW = g.MeasureString(hdrTitle, fHeader, 300, StringFormat.GenericTypographic).Width;
-                        string scaleTag = ScaleKind != ScaleGuideKind.Off ? ScaleGuide.FullLabel(ScaleKind, ScaleRoot) : "自由音高 · 纯 YIN";
+                        string scaleTag = ScaleKind != ScaleGuideKind.Off ? ScaleGuide.FullLabel(ScaleKind, ScaleRoot) : (LiveVocalFocus ? "自由音高 · 快速分离" : "自由音高 · 纯 YIN");
                         float scaleX = 19f + titleW + 12f;
                         g.DrawString(scaleTag, fSmallBold, ScaleKind != ScaleGuideKind.Off ? bMint : bMuted, scaleX, 16, StringFormat.GenericTypographic);
                         float scaleW = g.MeasureString(scaleTag, fSmallBold, 240, StringFormat.GenericTypographic).Width;
@@ -1419,7 +1428,7 @@ namespace VocalTrace
                 ScaleGuide.EvaluatePitch(micMidi, ScaleKind, ScaleRoot, out micNearest, out micCents, out micInScale);
                 if (bothVoiced)
                 {
-                    diffCents = (micMidi - refMidi) * 100.0;
+                    diffCents = PitchSession.PitchDeltaCents(micMidi, refMidi, LiveDualOctaveEquiv);
                     if (Math.Abs(diffCents) <= PitchSession.InTuneCents)
                     { micBrush = bMint; micGuidePen = pLiveGuide; }
                     else
@@ -1438,29 +1447,38 @@ namespace VocalTrace
             }
 
             // Cache dual header strings (zero steady-state allocations)
-            if (refNearest != lastRefMidiRound || lastLiveJianpu != ShowJianpu || lastLiveKeyRoot != KeyRoot)
+            bool enteringDual = !lastLiveDualFlag;
+            bool styleChanged = lastLiveJianpu != ShowJianpu || lastLiveKeyRoot != KeyRoot;
+            if (enteringDual) lastLiveDualFlag = true;
+            if (styleChanged) { lastLiveJianpu = ShowJianpu; lastLiveKeyRoot = KeyRoot; }
+
+            if (refNearest != lastRefMidiRound || styleChanged || enteringDual)
             {
                 lastRefMidiRound = refNearest;
                 cachedRefNote = refNearest < 0 ? "内 —" : "内 " + FormatNote(refNearest);
             }
-            if (micNearest != lastLiveMidiRound || lastLiveJianpu != ShowJianpu || lastLiveKeyRoot != KeyRoot || !lastLiveDualFlag)
+            if (micNearest != lastLiveMidiRound || styleChanged || enteringDual)
             {
                 lastLiveMidiRound = micNearest;
-                lastLiveJianpu = ShowJianpu;
-                lastLiveKeyRoot = KeyRoot;
-                lastLiveDualFlag = true;
                 cachedDualMicNote = micNearest < 0 ? "麦 —" : "麦 " + FormatNote(micNearest);
             }
             int centsInt = bothVoiced ? (int)Math.Round(diffCents) : (micVoiced ? (int)Math.Round(micCents) : (refVoiced ? (int)Math.Round(refCents) : int.MinValue));
             bool activeInScale = bothVoiced ? true : (micVoiced ? micInScale : refInScale);
-            if (centsInt != lastLiveCentsInt || lastLiveInScale != activeInScale || lastLiveDualFlag != true)
+            if (centsInt != lastLiveCentsInt || lastLiveInScale != activeInScale || enteringDual)
             {
                 lastLiveCentsInt = centsInt;
                 lastLiveInScale = activeInScale;
                 if (centsInt == int.MinValue) cachedLiveCents = "—";
                 else if (bothVoiced)
                 {
-                    if (Math.Abs(centsInt) <= 10) cachedLiveCents = "准确";
+                    int absC = Math.Abs(centsInt);
+                    if (absC <= 10) cachedLiveCents = "准确";
+                    else if (absC >= 995) cachedLiveCents = (centsInt > 0 ? "+" : "") + (int)Math.Round(centsInt / 100.0) + "st";
+                    else if (absC >= 100)
+                    {
+                        int stTenths = (int)Math.Round(centsInt / 10.0);
+                        cachedLiveCents = (stTenths > 0 ? "+" : "") + (stTenths / 10.0).ToString("0.0") + "st";
+                    }
                     else if (centsInt > 0) cachedLiveCents = "+" + centsInt + "¢";
                     else cachedLiveCents = centsInt + "¢";
                 }
@@ -1495,7 +1513,7 @@ namespace VocalTrace
             }
 
             // Compact dual -50c..0c..+50c tuner bar
-            float tunerRight = readoutLeft - 42f;
+            float tunerRight = readoutLeft - 56f;
             float avail = tunerRight - bdHeaderRight - 14f;
             float tunerW = Math.Min(148f, Math.Max(0f, avail));
             float tunerLeft = tunerRight - tunerW;
@@ -1636,8 +1654,8 @@ namespace VocalTrace
                         continue;
                     }
                     double t = origin + i * LivePitchTrack.Step;
-                    float rp = LiveRefTrack != null ? LiveRefTrack.At(t) : float.NaN;
-                    int col = float.IsNaN(rp) ? 2 : (Math.Abs(p - rp) * 100.0 <= PitchSession.InTuneCents ? 0 : 1);
+                    float rp = LiveRefTrack != null ? LiveRefTrack.AtNearest(t, 0.030) : float.NaN;
+                    int col = float.IsNaN(rp) ? 2 : (Math.Abs(PitchSession.PitchDeltaCents(p, rp, LiveDualOctaveEquiv)) <= PitchSession.InTuneCents ? 0 : 1);
                     var at = new PointF(plot.Left + (float)(t - left) * invSpan,
                                         plot.Bottom - (p - low) * spacing);
                     if (uLen > 0 && (Math.Abs(p - uPrev) >= 2.0f || col != uCol))

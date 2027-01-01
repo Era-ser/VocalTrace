@@ -63,10 +63,10 @@ namespace VocalTrace
         int vsyncPending;
         bool timerPeriodActive;
         readonly Transport transport;
-        readonly MicrophoneMonitor mic=new MicrophoneMonitor();
-        readonly MicrophoneMonitor loopbackMon=new MicrophoneMonitor();
-        readonly LivePitchTrack liveTrack=new LivePitchTrack();
-        readonly LivePitchTrack loopbackTrack=new LivePitchTrack();
+        MicrophoneMonitor mic=new MicrophoneMonitor();
+        MicrophoneMonitor loopbackMon=new MicrophoneMonitor();
+        LivePitchTrack liveTrack=new LivePitchTrack();
+        LivePitchTrack loopbackTrack=new LivePitchTrack();
         double dualScoreSum;
         int dualScoredFrames;
         readonly ContextMenuStrip zoomMenu=new ContextMenuStrip();
@@ -96,7 +96,8 @@ namespace VocalTrace
         LiveInputSource liveSource=LiveInputSource.Microphone;
         int selectedMicIndex;
         string selectedLoopbackDeviceId;
-        bool loopbackVocalFocus;
+        bool loopbackVocalFocus = true;
+        bool dualOctaveEquivalent;
         double liveElapsedBase, liveClockStart, liveViewSeconds;
         string lastLiveTimeText="";
         bool HasChords { get { return song!=null && song.Chords!=null && song.Chords.ChordCount>0; } }
@@ -255,7 +256,8 @@ namespace VocalTrace
                     micDelayMs=delay;
                     foreach(ToolStripMenuItem option in delayMenu.DropDownItems) option.Checked=option==item;
                     if(session!=null) session.BreakPhrase();
-                    status.Text="跟唱轨迹和评分将额外提前 "+delay+" ms，适用于耳机或声卡延迟。";
+                    if(liveMode && liveSource==LiveInputSource.Dual) liveTrack.BreakPhrase();
+                    status.Text="跟唱与双路测音轨迹将额外提前 "+delay+" ms，适用于耳机或声卡延迟。";
                 };
                 delayMenu.DropDownItems.Add(item);
             }
@@ -579,15 +581,15 @@ namespace VocalTrace
         void RefreshLiveCaption()
         {
             string s;
+            string loopbackMode = loopbackVocalFocus ? "快速人声分离" : "原始混音";
             if (liveSource == LiveInputSource.Dual)
             {
-                s = "内录 + 麦克风双路 · 建议戴耳机防串音";
-                if (loopbackVocalFocus) s += " · 中置人声优先";
+                s = "内录（" + loopbackMode + "）+ 麦克风" + (dualOctaveEquivalent ? " · 八度等效" : "") + " · 建议戴耳机防串音";
             }
             else if (liveSource == LiveInputSource.SystemLoopback)
             {
                 string dev = string.IsNullOrEmpty(mic.ActiveDeviceName) ? "" : (" · " + mic.ActiveDeviceName);
-                s = "WASAPI 电脑内录" + dev + (loopbackVocalFocus ? " · 中置人声优先" : "");
+                s = "WASAPI 电脑内录 · " + loopbackMode + dev;
             }
             else
             {
@@ -623,17 +625,44 @@ namespace VocalTrace
             }
 
             liveMenu.Items.Add(new ToolStripSeparator());
-            var vocalFocusItem = new ToolStripMenuItem("内录中置人声优先（抑制左右伴奏）") { Checked = loopbackVocalFocus };
+            var vocalFocusItem = new ToolStripMenuItem("内录快速人声分离") {
+                Name = "LoopbackVocalFocus", Checked = loopbackVocalFocus,
+                ToolTipText = "根据频谱和谐波特征减弱伴奏干扰，关闭后直接测原始混音。\n只影响内录测音，不改变播放声音、麦克风测音或离线分析。"
+            };
             vocalFocusItem.Click += delegate {
                 loopbackVocalFocus = !loopbackVocalFocus;
                 if (liveMode && (liveSource == LiveInputSource.SystemLoopback || liveSource == LiveInputSource.Dual))
-                    EnterLivePitchMode(liveSource);
-                else
-                    status.Text = loopbackVocalFocus
-                        ? "已开启内录中置人声优先：将抑制左右声道立体声伴奏。"
-                        : "已关闭内录中置人声优先：适合纯乐器或单声道内录。";
+                {
+                    var input = liveSource == LiveInputSource.Dual ? loopbackMon : mic;
+                    input.SetVocalFocus(loopbackVocalFocus);
+                    chart.LiveVocalFocus = loopbackVocalFocus;
+                    chart.Invalidate();
+                    RefreshLiveCaption();
+                }
+                status.Text = loopbackVocalFocus
+                    ? "已开启内录快速人声分离。测音时会根据频谱和谐波特征减弱伴奏干扰。"
+                    : "已关闭内录快速人声分离。内录将直接测量原始混音的音高。";
             };
             liveMenu.Items.Add(vocalFocusItem);
+
+            var octaveEqItem = new ToolStripMenuItem("双路八度等效（忽略 ±12 半音）") {
+                Name = "DualOctaveEquivalent", Checked = dualOctaveEquivalent,
+                ToolTipText = "双路跟唱时按八度折算音准与评分，适合男声跟唱女声或女声跟唱男声。\n只影响双路跟唱的评分与着色，不改变音高绘制位置或离线分析。"
+            };
+            octaveEqItem.Click += delegate {
+                dualOctaveEquivalent = !dualOctaveEquivalent;
+                if (liveMode && liveSource == LiveInputSource.Dual)
+                {
+                    chart.LiveDualOctaveEquiv = dualOctaveEquivalent;
+                    RecalculateDualScore();
+                    RefreshLiveCaption();
+                    chart.Invalidate();
+                }
+                status.Text = dualOctaveEquivalent
+                    ? "已开启双路八度等效：相差整数八度时仍按音准计分与着色。"
+                    : "已关闭双路八度等效：双路跟唱按绝对音高严格计分与着色。";
+            };
+            liveMenu.Items.Add(octaveEqItem);
 
             var outSub = new ToolStripMenuItem("选择内录播放设备");
             var defItem = new ToolStripMenuItem("默认系统播放设备（自动跟随）") { Checked = string.IsNullOrEmpty(selectedLoopbackDeviceId) };
@@ -689,6 +718,36 @@ namespace VocalTrace
             liveMenu.Items.Add(micSub);
         }
 
+        internal static double AlignDualMicTime(double cur, double now, double frameTime, int delayMs)
+        {
+            return cur - Math.Max(0.0, now - (frameTime - delayMs / 1000.0));
+        }
+
+        void RecalculateDualScore()
+        {
+            dualScoreSum = 0;
+            dualScoredFrames = 0;
+            if (liveTrack.Count > 0 && loopbackTrack.Count > 0)
+            {
+                for (double t = liveTrack.OriginSeconds; t <= liveTrack.Duration + 1e-9; t += 0.025)
+                {
+                    float u = liveTrack.At(t);
+                    if (float.IsNaN(u)) continue;
+                    float rp = loopbackTrack.AtNearest(t, 0.030);
+                    if (float.IsNaN(rp)) continue;
+                    double acc = PitchSession.FrameAccuracy(u, rp, dualOctaveEquivalent);
+                    if (!double.IsNaN(acc))
+                    {
+                        dualScoreSum += acc;
+                        dualScoredFrames++;
+                    }
+                }
+            }
+            chart.LiveDualScore = dualScoredFrames >= 8
+                ? (int)Math.Round(100.0 * dualScoreSum / dualScoredFrames)
+                : -1;
+        }
+
         void AdvancePlaybackAndMic(bool immediatePaint)
         {
             if (liveMode)
@@ -699,18 +758,24 @@ namespace VocalTrace
                     bool lActive = loopbackMon.Active;
                     if (!mActive && !lActive)
                     {
-                        ExitLivePitchMode(false);
+                        ExitLivePitchMode(true);
                         status.Text = "麦克风与电脑音频内录均已停止，请检查音频设备。";
                         return;
                     }
                     if (!lActive)
                     {
+                        loopbackMon.Stop();
+                        loopbackTrack.Reset();
+                        dualScoreSum = 0;
+                        dualScoredFrames = 0;
                         liveSource = LiveInputSource.Microphone;
                         chart.LiveDualMode = false;
+                        chart.LiveDualOctaveEquiv = false;
                         chart.LiveRefTrack = null;
                         chart.LiveRefMidi = float.NaN;
                         chart.LiveDualScore = -1;
                         chart.LiveSourceLabel = "麦克风";
+                        chart.LiveVocalFocus = false;
                         liveBtn.Text = "麦测音 ● ▾"; liveBtn.Invalidate();
                         title.Text = "实时清唱测音";
                         RefreshLiveCaption();
@@ -718,21 +783,41 @@ namespace VocalTrace
                     }
                     else if (!mActive)
                     {
-                        EnterLivePitchMode(LiveInputSource.SystemLoopback);
+                        mic.Stop();
+                        var oldMic = mic;
+                        mic = loopbackMon;
+                        loopbackMon = oldMic;
+                        var oldTrack = liveTrack;
+                        liveTrack = loopbackTrack;
+                        loopbackTrack = oldTrack;
+                        loopbackTrack.Reset();
+                        dualScoreSum = 0;
+                        dualScoredFrames = 0;
+                        liveSource = LiveInputSource.SystemLoopback;
+                        chart.LiveDualMode = false;
+                        chart.LiveDualOctaveEquiv = false;
+                        chart.LiveTrack = liveTrack;
+                        chart.LiveRefTrack = null;
+                        chart.LiveUserMidi = liveTrack.LastMidi;
+                        chart.LiveRefMidi = float.NaN;
+                        chart.LiveDualScore = -1;
+                        chart.LiveSourceLabel = "电脑内录";
+                        chart.LiveVocalFocus = loopbackVocalFocus;
+                        liveBtn.Text = "内录中 ● ▾"; liveBtn.Invalidate();
+                        title.Text = "电脑内录实时测音";
+                        RefreshLiveCaption();
                         status.Text = "麦克风已断开，已自动切换为仅电脑内录测音。";
-                        return;
                     }
-
-                    double dNow = LivePitchFrame.Now;
-                    bool dUpdated = false;
-                    if (!livePaused)
+                    else
                     {
-                        double cur = Math.Max(0.0, liveElapsedBase + (dNow - liveClockStart));
-                        liveViewSeconds = cur;
-                        LivePitchFrame lf;
-                        bool gotLoop = false;
-                        if (loopbackMon.Active)
+                        double dNow = LivePitchFrame.Now;
+                        bool dUpdated = false;
+                        if (!livePaused)
                         {
+                            double cur = Math.Max(0.0, liveElapsedBase + (dNow - liveClockStart));
+                            liveViewSeconds = cur;
+                            LivePitchFrame lf;
+                            bool gotLoop = false;
                             while (loopbackMon.TryRead(out lf))
                             {
                                 double tFrame = Math.Max(0.0, cur - Math.Max(0.0, dNow - lf.Time));
@@ -750,48 +835,48 @@ namespace VocalTrace
                                     chart.LiveRefMidi = float.NaN;
                                 }
                             }
-                        }
 
-                        LivePitchFrame mf;
-                        while (mic.TryRead(out mf))
-                        {
-                            double tFrame = Math.Max(0.0, cur - Math.Max(0.0, dNow - mf.Time));
-                            liveTrack.Record(tFrame, mf.Midi);
-                            chart.LiveUserMidi = liveTrack.LastMidi;
-                            if (!float.IsNaN(mf.Midi) && liveSource == LiveInputSource.Dual)
+                            LivePitchFrame mf;
+                            while (mic.TryRead(out mf))
                             {
-                                float rp = loopbackTrack.At(tFrame);
-                                if (float.IsNaN(rp) && Math.Abs(cur - tFrame) < 0.08) rp = loopbackTrack.LastMidi;
-                                if (!float.IsNaN(rp))
+                                double tFrame = AlignDualMicTime(cur, dNow, mf.Time, micDelayMs);
+                                if (tFrame < 0.0) continue;
+                                liveTrack.Record(tFrame, mf.Midi);
+                                chart.LiveUserMidi = liveTrack.LastMidi;
+                                if (!float.IsNaN(mf.Midi))
                                 {
-                                    double acc = PitchSession.FrameAccuracy(mf.Midi, rp);
-                                    if (!double.IsNaN(acc))
+                                    float rp = loopbackTrack.AtNearest(tFrame, 0.030);
+                                    if (!float.IsNaN(rp))
                                     {
-                                        dualScoreSum += acc;
-                                        dualScoredFrames++;
-                                        chart.LiveDualScore = dualScoredFrames >= 8
-                                            ? (int)Math.Round(100.0 * dualScoreSum / dualScoredFrames)
-                                            : -1;
+                                        double acc = PitchSession.FrameAccuracy(mf.Midi, rp, dualOctaveEquivalent);
+                                        if (!double.IsNaN(acc))
+                                        {
+                                            dualScoreSum += acc;
+                                            dualScoredFrames++;
+                                            chart.LiveDualScore = dualScoredFrames >= 8
+                                                ? (int)Math.Round(100.0 * dualScoreSum / dualScoredFrames)
+                                                : -1;
+                                        }
                                     }
                                 }
+                                dUpdated = true;
                             }
-                            dUpdated = true;
-                        }
 
-                        chart.Seconds = cur;
-                        chart.Invalidate();
-                        if (immediatePaint) chart.Update();
-                        string tStr = Style.Time(cur, true);
-                        if (tStr != lastLiveTimeText) { lastLiveTimeText = tStr; time.Text = tStr; }
+                            chart.Seconds = cur;
+                            chart.Invalidate();
+                            if (immediatePaint) chart.Update();
+                            string tStr = Style.Time(cur, true);
+                            if (tStr != lastLiveTimeText) { lastLiveTimeText = tStr; time.Text = tStr; }
+                        }
+                        else
+                        {
+                            LivePitchFrame dump;
+                            while (mic.TryRead(out dump)) { }
+                            while (loopbackMon.TryRead(out dump)) { }
+                            if (dUpdated) chart.Invalidate();
+                        }
+                        return;
                     }
-                    else
-                    {
-                        LivePitchFrame dump;
-                        while (mic.TryRead(out dump)) { }
-                        while (loopbackMon.TryRead(out dump)) { }
-                        if (dUpdated) chart.Invalidate();
-                    }
-                    return;
                 }
 
                 if (!mic.Active)
@@ -1718,11 +1803,13 @@ namespace VocalTrace
 
             chart.LiveMode = true;
             chart.LiveDualMode = (source == LiveInputSource.Dual);
+            chart.LiveDualOctaveEquiv = (source == LiveInputSource.Dual) && dualOctaveEquivalent;
             chart.LivePaused = false;
             chart.LiveTrack = liveTrack;
             chart.LiveRefTrack = (source == LiveInputSource.Dual ? loopbackTrack : null);
             chart.LiveSourceLabel = source == LiveInputSource.Dual ? "内录 + 麦克风"
                 : (source == LiveInputSource.SystemLoopback ? "电脑内录" : "麦克风");
+            chart.LiveVocalFocus = (source == LiveInputSource.SystemLoopback || source == LiveInputSource.Dual) && loopbackVocalFocus;
             chart.MicActive = true;
             chart.LiveUserMidi = float.NaN;
             chart.LiveRefMidi = float.NaN;
@@ -1745,7 +1832,7 @@ namespace VocalTrace
             status.Text = source == LiveInputSource.Dual
                 ? "双路实时跟唱已开启（请戴耳机防串音）：金色宽带/菱形 ◇ = 电脑内录，青绿/珊瑚红细线/圆点 ● = 你的麦克风。"
                 : (source == LiveInputSource.SystemLoopback
-                    ? "电脑内录测音已开启：播放浏览器/视频/播放器中的声音即可实时识别音高；可在「实时测音 ▾」切换中置人声优先或设备。"
+                    ? "正在测量电脑播放的声音。可在「内录中 ▾」切换快速人声分离或选择播放设备。"
                     : "实时测音已开启：无需播放音频，对着麦克风发声即可看到纯 YIN 音高曲线；可在下方「音阶 ▾」切换参考线。");
             UpdateActions();
             SetVSyncActive(ShouldRunVSync());
@@ -1759,7 +1846,9 @@ namespace VocalTrace
             livePaused = false;
             chart.LiveMode = false;
             chart.LiveDualMode = false;
+            chart.LiveDualOctaveEquiv = false;
             chart.LiveRefTrack = null;
+            chart.LiveVocalFocus = false;
             chart.LivePaused = false;
             chart.LiveUserMidi = float.NaN;
             chart.LiveRefMidi = float.NaN;
@@ -1832,6 +1921,7 @@ namespace VocalTrace
                 seek.SetLiveDuration(0, 0);
                 status.Text = "已恢复实时测音。";
             }
+            UpdateActions();
             SetVSyncActive(ShouldRunVSync());
             chart.Invalidate();
         }
@@ -2630,7 +2720,13 @@ namespace VocalTrace
         }
         protected override bool ProcessCmdKey(ref Message m,Keys key)
         {
-            if(liveMode && analysis==null && key==Keys.Space) { ToggleLivePause(); return true; }
+            if(liveMode && analysis==null) {
+                if(key==Keys.Space) { ToggleLivePause(); return true; }
+                if(livePaused && (key==Keys.Left || key==Keys.Right)) {
+                    SeekLive(liveViewSeconds + (key==Keys.Left ? -1.0 : 1.0));
+                    return true;
+                }
+            }
             if(analysis==null && song!=null && !liveMode) {
                 if(key==Keys.Space) { Toggle(); return true; }
                 if(key==Keys.Left || key==Keys.Right) {

@@ -5,6 +5,11 @@ set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 set "opts=/nologo /codepage:65001 /platform:x64 /optimize+ /target:exe /r:NAudio.dll /r:NVorbis.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Xml.dll /r:System.IO.Compression.dll"
 "%CSC%" %opts% /main:VocalTrace.AnalysisTests /out:AnalysisTests.exe src\*.cs tests\*.cs
 if errorlevel 1 goto fail
+if /i "%~1"=="--live" (
+  AnalysisTests.exe --live
+  if errorlevel 1 goto fail
+  goto success
+)
 AnalysisTests.exe tests\audio_example.mp3 --long
 if errorlevel 1 goto fail
 if /i "%~1"=="--analysis" goto success

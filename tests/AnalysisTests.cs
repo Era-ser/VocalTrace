@@ -15,6 +15,8 @@ namespace VocalTrace
             try {
                 if (args.Length == 1 && args[0] == "--make-demo")
                     RhythmAccuracyTests.TestSweeps(Path.Combine("tests", "strum-demo.wav"));
+                else if (args.Length == 1 && args[0] == "--live")
+                    PracticeTests.RunLive();
                 else if (args.Length == 2 && args[0] == "--rhythm")
                     DumpRhythm(args[1]);
                 else RunTests(args);
